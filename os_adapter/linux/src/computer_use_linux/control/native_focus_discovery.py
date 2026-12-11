@@ -234,8 +234,10 @@ class NativeFocusDiscovery:
 
         The client reads what the provider's steps did not reach: the children
         of parent from index, then the later siblings of each ancestor up to
-        the window. It answers as the provider's search does, and spends none
-        of the tree walk's nodes on what that search already passed.
+        the window. It answers as the provider's search does. Its nodes are
+        counted apart from the tree walk's: when it finds no focused object,
+        or more nodes than it may read, the tree walk still has all of its
+        own, as if the client had not read on.
         """
         levels, root_key = [], self._key(self.root)
         for _ in range(128):
@@ -247,7 +249,7 @@ class NativeFocusDiscovery:
             if self._hidden(parent):
                 levels.clear()
             if self._key(parent) == root_key:
-                rest = self._walk(pending=levels[::-1])
+                rest = self._walk(pending=levels[::-1], counted=set())
                 return next((obj for obj in rest if self.is_focused(obj)), None)
             index, parent = self._call("get_index_in_parent", parent), self._call("get_parent", parent)
             # pylint: disable-next=unidiomatic-typecheck
@@ -309,10 +311,11 @@ class NativeFocusDiscovery:
                 raise
             self.ax.ctx.check()
 
-    def _walk(self, root=None, pending=None, named=False):
+    def _walk(self, root=None, pending=None, named=False, counted=None):
         if pending is None:
             pending = [iter((self.root if root is None else root,))]
         seen, oversized = set(), []
+        counted = self.search_seen if counted is None else counted
         while pending:
             if named and self._named_read >= self.SEARCH_NODES:
                 # The walk of a named control has its own allowance, apart
@@ -339,8 +342,8 @@ class NativeFocusDiscovery:
                 continue
             seen.add(key)
             if not named:
-                self.search_seen.add(key)
-                if len(self.search_seen) > self.SEARCH_NODES:
+                counted.add(key)
+                if len(counted) > self.SEARCH_NODES:
                     raise _InitialProbeBudget(
                         "The native focused-object search exceeded its initial budget.", "input_unavailable"
                     )

@@ -442,6 +442,35 @@ def test_step_budget_at_an_unknown_position_skips_the_searched_scopes(window, br
     sequence.validate()
 
 
+@pytest.mark.parametrize("addressed", (False, True), ids=("app", "field"))
+def test_reading_on_leaves_the_tree_walk_its_nodes(window, addressed):
+    # While the provider's steps run, the focused field and the searched menu
+    # change places. The field is now before the position where the steps
+    # end, and more controls than a walk reads come after that position.
+    # Reading on finds no focus within its own nodes, and the tree walk still
+    # has all of its own for the window, where the field is its second node.
+    searched_menu(window.root)
+    siblings = managed_then_siblings(window.root, 140)
+    field = text_field("field", window.root, focused=True)
+    moved = []
+
+    def matches(scope, *rest):
+        answer = provider_matches(scope, *rest)
+        if scope is siblings[100] and not moved:
+            children = window.root.children
+            children[0], children[-1] = children[-1], children[0]
+            moved.append(True)
+        return answer
+
+    with patch.object(window.ax.atspi.Collection, "get_matches", matches):
+        sequence = window.capture(field if addressed else None)
+
+    assert moved
+    assert sequence.obj is field
+    assert sequence.source == "tree"
+    sequence.validate()
+
+
 def test_window_larger_than_the_node_budget_without_focus_is_still_reported(window, native_modules):
     # Unchanged: the allowance of a named control's walk is not the window's.
     for index in range(1100):
