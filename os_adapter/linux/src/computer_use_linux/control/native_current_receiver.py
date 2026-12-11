@@ -49,7 +49,9 @@ class NativeCurrentReceiver:
             self.ax.pump()
             discovery = NativeFocusDiscovery(self.ax, root, ctx)
             terminal = discovery.text_receiver_terminal
-            focused, path = discovery.discover(terminal=terminal)
+            # The search of the window reads no container too large to
+            # search; the requested container is named, so its walk may.
+            focused, path = discovery.discover(terminal=terminal, addressed=obj)
             if focused is None:
                 return publish("absent", detail="No current accessible receiver was reported in the original window.")
             requested = self.ax.native_key(obj)

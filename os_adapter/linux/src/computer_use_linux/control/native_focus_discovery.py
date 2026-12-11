@@ -24,17 +24,23 @@ class _ProviderSearchIncomplete(Exception):
     """The provider's answers cannot complete the search; the tree walk decides."""
 
 
+class _ProviderStepsSpent(_ProviderSearchIncomplete):
+    """The step budget ended before a child position; the client reads on from it."""
+
+
 class NativeFocusDiscovery:
     SEARCH_NODES = 1024
     # A container that manages its descendants may report far more children
     # than it holds (a spreadsheet table reports up to 2**31 - 1 cells), and
-    # each child read creates one in the provider. No search, by the provider
-    # or by the tree walk, enters such a container with more children than
-    # this while it is not focused. at-spi2-core 2.50 and later read at most
-    # the same number of children of one object in a provider query.
+    # each child read creates one in the provider. No search of the window,
+    # by the provider or by the tree walk, enters such a container with more
+    # children than this while it is not focused. Only the walk of a control
+    # the caller named reads its children, SEARCH_NODES objects at most.
+    # at-spi2-core 2.50 and later read at most the same number of children
+    # of one object in a provider query.
     MANAGED_CHILDREN = 65536
     # Each provider query and each later sibling read while resuming counts.
-    # Past this budget the bounded tree walk decides.
+    # Past this budget the client reads on from the provider's position.
     RESUME_STEPS = 256
     _TEXT_RECEIVER_ROLES = frozenset(("entry", "text", "password text"))
 
@@ -43,6 +49,7 @@ class NativeFocusDiscovery:
         self.objects, self.search_seen = {}, set()
         self.candidate_seen, self.source = False, "tree"
         self._provider_searched, self._resume_exhausted = set(), False
+        self._provider_complete, self._oversized_met, self._named_read = False, False, 0
 
     def _key(self, obj):
         # GObject identity is native proxy identity. Keep every compared proxy
@@ -126,6 +133,7 @@ class NativeFocusDiscovery:
         raise Failure("The keyboard recipient no longer belongs to the original working window.", "stale_target")
 
     def _collection(self):
+        self._provider_complete = False
         if "Collection" not in self._call("get_interfaces", self.root):
             return None
         a = self.ax.atspi
@@ -141,7 +149,12 @@ class NativeFocusDiscovery:
         match = a.CollectionMatchType.ALL
         rule = a.MatchRule.new(states, a.CollectionMatchType.ANY, {}, match, [], match, [], match, False)
         try:
-            found = self._provider_search(self.root, rule, iter(range(self.RESUME_STEPS)))
+            try:
+                found = self._provider_search(self.root, rule, iter(range(self.RESUME_STEPS)))
+            except _ProviderStepsSpent as stop:
+                # The provider had searched everything before this position.
+                found = self._read_on(*stop.args)
+            self._provider_complete = found is None
         except (_ProviderSearchIncomplete, Failure) as error:
             if isinstance(error, Failure) and error.code in ("cancelled", "deadline_exceeded"):
                 raise
@@ -180,7 +193,7 @@ class NativeFocusDiscovery:
             if type(index) is not int or type(count) is not int or not 0 <= index < count <= 2147483647:
                 break
             for position in range(index + 1, count):
-                self._step(steps)
+                self._step(steps, parent, position)
                 sibling = self._call("get_child_at_index", parent, position)
                 if sibling is None:
                     raise _ProviderSearchIncomplete()
@@ -199,7 +212,7 @@ class NativeFocusDiscovery:
         raise _ProviderSearchIncomplete()
 
     def _first_match(self, scope, rule, steps):
-        self._step(steps)
+        self._step(steps, scope, 0)
         a = self.ax.atspi
         # Request the first match alone. Looking for more matches can exhaust
         # huge virtual content when only one control is focused.
@@ -211,50 +224,134 @@ class NativeFocusDiscovery:
         )
         return matches[0] if matches else None
 
-    def _step(self, steps):
+    def _step(self, steps, parent, index):
         if next(steps, None) is None:
             self._resume_exhausted = True
-            raise _ProviderSearchIncomplete()
+            raise _ProviderStepsSpent(parent, index)
+
+    def _read_on(self, parent, index):
+        """Return the first FOCUSED object from a child position on, in document order, or None.
+
+        The client reads what the provider's steps did not reach: the children
+        of parent from index, then the later siblings of each ancestor up to
+        the window. It answers as the provider's search does, and spends none
+        of the tree walk's nodes on what that search already passed.
+        """
+        levels, root_key = [], self._key(self.root)
+        for _ in range(128):
+            count = self._call("get_child_count", parent)
+            # pylint: disable-next=unidiomatic-typecheck
+            if type(count) is not int or not 0 <= index <= count <= 2147483647:
+                break
+            levels.append(self._children(parent, count, index))
+            if self._hidden(parent):
+                levels.clear()
+            if self._key(parent) == root_key:
+                rest = self._walk(pending=levels[::-1])
+                return next((obj for obj in rest if self.is_focused(obj)), None)
+            index, parent = self._call("get_index_in_parent", parent), self._call("get_parent", parent)
+            # pylint: disable-next=unidiomatic-typecheck
+            if type(index) is not int or index < 0 or parent is None:
+                break
+            index += 1
+        # Parents that do not lead back to the window leave the position unknown.
+        raise _ProviderSearchIncomplete()
 
     def _unbounded(self, obj, states, count=None):
-        """An unfocused container that manages more children than any search reads."""
+        """An unfocused container that manages more children than a search can read in full.
+
+        The discovery remembers that it met one: only then does the walk of a
+        named control have anything to add to the search of the window.
+        """
         flags = self.ax.atspi.StateType
         if not states.contains(flags.MANAGES_DESCENDANTS) or states.contains(flags.FOCUSED):
             return False
         count = self._call("get_child_count", obj) if count is None else count
         # pylint: disable-next=unidiomatic-typecheck
-        return type(count) is not int or not 0 <= count <= self.MANAGED_CHILDREN
+        if type(count) is int and 0 <= count <= self.MANAGED_CHILDREN:
+            return False
+        self._oversized_met = True
+        return True
 
-    def _children(self, obj, count):
-        for index in range(count):
+    def _children(self, obj, count, start=0):
+        for index in range(start, count):
             child = self._call("get_child_at_index", obj, index)
             require(child is not None, "The native focused-object search is incomplete.", "input_unavailable")
             yield child
 
-    def _walk(self, root=None):
-        pending, seen = [iter((self.root if root is None else root,))], set()
+    def _tree(self, subtree, addressed):
+        """The bounded tree walk, and the walk of the control the caller named for input.
+
+        The search of the window reads no oversized container; the walk of a
+        named control does. That walk comes once the window is known to hold
+        no focused object elsewhere: before the tree walk when the provider's
+        search was complete, since the tree walk would first spend its nodes
+        on the objects that search covered, and after the tree walk otherwise.
+        """
+        walks = [self._walk(subtree)]
+        if addressed is not None:
+            walks.insert(0 if subtree is None and self._provider_complete else 1, self._named(addressed))
+        for walk in walks:
+            yield from walk
+
+    def _named(self, addressed):
+        # Decided when its turn comes: the tree walk before it may be the
+        # first to meet an oversized container.
+        if self._oversized_met:
+            yield from self._unfailing(self._walk(addressed, named=True))
+
+    def _unfailing(self, walk):
+        """Reads that add to the search of the window: a failed one leaves its result as it was."""
+        try:
+            yield from walk
+        except (Failure, self.ax.glib.Error) as error:
+            if isinstance(error, Failure) and error.code in ("cancelled", "deadline_exceeded"):
+                raise
+            self.ax.ctx.check()
+
+    def _walk(self, root=None, pending=None, named=False):
+        if pending is None:
+            pending = [iter((self.root if root is None else root,))]
+        seen, oversized = set(), []
         while pending:
+            if named and self._named_read >= self.SEARCH_NODES:
+                # The walk of a named control has its own allowance, apart
+                # from the nodes of the search of the window, since no number
+                # of reads covers an oversized container. Each object read
+                # counts, already known or not, and the walk ends without
+                # failing after SEARCH_NODES of them.
+                return
             try:
                 obj = next(pending[-1])
             except StopIteration:
                 pending.pop()
                 continue
             key = self._key(obj)
+            if named:
+                self._named_read += 1
             # Budget fallback spends its nodes on unfinished scopes. A failed
-            # read or a completed query with no focus still gets the full walk.
-            if key in seen or (self._resume_exhausted and key in self._provider_searched):
+            # read or a completed query with no focus still gets the full walk,
+            # and so does a named control: the provider's search of a scope
+            # passed over the oversized containers in it.
+            elif self._resume_exhausted and key in self._provider_searched:
+                continue
+            if key in seen:
                 continue
             seen.add(key)
-            self.search_seen.add(key)
-            if len(self.search_seen) > self.SEARCH_NODES:
-                raise _InitialProbeBudget(
-                    "The native focused-object search exceeded its initial budget.", "input_unavailable"
-                )
+            if not named:
+                self.search_seen.add(key)
+                if len(self.search_seen) > self.SEARCH_NODES:
+                    raise _InitialProbeBudget(
+                        "The native focused-object search exceeded its initial budget.", "input_unavailable"
+                    )
             self.ax.live(obj)
             states = self._states(obj)
             if self._hidden(obj, states):
                 continue
-            yield obj
+            # The search of the window reads each object's state again. The
+            # walk of a named control hands over the focused ones alone.
+            if not named or states.contains(self.ax.atspi.StateType.FOCUSED):
+                yield obj
             count = self._call("get_child_count", obj)
             require(
                 # Exact types preserve scalar validation and identity contracts.
@@ -264,13 +361,21 @@ class NativeFocusDiscovery:
                 "input_unavailable",
             )
             if self._unbounded(obj, states, count):
+                # Passed over, so that it cannot keep the walk from a receiver
+                # elsewhere. The walk of a named control reads its children
+                # once the rest of that control is read, and so does a search
+                # that starts at the container itself.
+                if named or obj is root:
+                    oversized.append(self._children(obj, count))
                 continue
             # Fetch one sibling only when it is needed. Prefetching every
             # child can exhaust the probe before yielding even its first
             # focused editor, despite stopping unrelated subtrees later.
             pending.append(self._children(obj, count))
+        for children in oversized:
+            yield from self._unfailing(self._walk(pending=[children], named=True))
 
-    def discover(self, *, probe=False, subtree=None, terminal=None):
+    def discover(self, *, probe=False, subtree=None, terminal=None, addressed=None):
         candidates = {}
         root_key = self._key(self.root)
         # Events are candidates, not state authority. A later notification
@@ -297,7 +402,7 @@ class NativeFocusDiscovery:
             self.ax.ctx.check()
             sources = None
         self.source = "tree" if sources is None else "collection"
-        sources = self._walk(subtree) if sources is None else sources
+        sources = self._tree(subtree, addressed) if sources is None else sources
         narrowed = set()
         try:
             while True:
@@ -342,7 +447,7 @@ class NativeFocusDiscovery:
                         # popup as its first match. It is not the current
                         # recipient; use the same bounded, visibility-aware
                         # tree discovery rather than accepting that match.
-                        self.source, sources = "tree", self._walk(subtree)
+                        self.source, sources = "tree", self._tree(subtree, addressed)
                         continue
                     break
         except NativeFocusConflict:

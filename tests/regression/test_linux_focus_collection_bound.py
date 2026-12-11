@@ -308,24 +308,151 @@ def test_provider_request_failure_does_not_enter_tree_fallback(window, native_mo
     walk.assert_not_called()
 
 
-@pytest.mark.parametrize("addressed", (False, True), ids=("app", "field"))
-def test_sibling_budget_preserves_the_receiver_after_searched_subtrees(window, addressed):
-    Node("managed", window.root, states=("SHOWING", "VISIBLE", "MANAGES_DESCENDANTS"))
-    menu = Node("menu", window.root)
+def searched_menu(parent):
+    menu = Node(f"{parent.name}-menu", parent)
     for index in range(1100):
-        Node(f"command-{index}", menu)
-    for index in range(127):
-        Node(f"sibling-{index}", window.root)
+        Node(f"{parent.name}-command-{index}", menu)
+
+
+def managed_then_siblings(parent, count):
+    """A container that stops the provider's query, then siblings that each cost two steps."""
+    Node(f"{parent.name}-managed", parent, states=("SHOWING", "VISIBLE", "MANAGES_DESCENDANTS"))
+    return [Node(f"{parent.name}-sibling-{index}", parent) for index in range(count)]
+
+
+def capture_past_the_step_budget(window, target=None):
+    """Capture, and check that the provider's steps ended before the last sibling."""
+    with patch.object(window.ax.atspi.Collection, "get_matches", wraps=provider_matches) as queries:
+        sequence = window.capture(target)
+    scopes = [call.args[0].name for call in queries.call_args_list]
+    assert len(scopes) < 256 and not any(name.endswith("-sibling-127") for name in scopes)
+    return sequence
+
+
+@pytest.mark.parametrize("addressed", (False, True), ids=("app", "field"))
+@pytest.mark.parametrize("menu", ("before", "after"))
+def test_step_budget_keeps_the_receiver_beyond_what_the_provider_searched(window, addressed, menu):
+    # The provider's steps end among the siblings of the container. It had
+    # already searched more controls than the tree walk reads: before the
+    # container with its first query, or after it with a later one.
+    if menu == "before":
+        searched_menu(window.root)
+    Node("managed", window.root, states=("SHOWING", "VISIBLE", "MANAGES_DESCENDANTS"))
+    if menu == "after":
+        searched_menu(window.root)
+    for index in range(128):
+        Node(f"root-sibling-{index}", window.root)
     field = text_field("field", window.root, focused=True)
 
-    sequence = window.capture(field if addressed else None)
+    sequence = capture_past_the_step_budget(window, field if addressed else None)
+
+    assert sequence.obj is field
+    assert sequence.source == "collection"
+    sequence.validate()
+
+
+@pytest.mark.parametrize("focused", range(120, 132))
+def test_receiver_at_the_position_where_the_steps_end_is_found(window, focused):
+    # The steps end before the sibling at index 127. A receiver just before
+    # that position is the provider's; from it on, the client's.
+    searched_menu(window.root)
+    siblings = managed_then_siblings(window.root, 140)
+    siblings[focused].states.add("FOCUSED")
+
+    sequence = window.capture()
+
+    assert sequence.obj is siblings[focused]
+    assert sequence.source == "collection"
+
+
+@pytest.mark.parametrize("receiver", ("inside", "after"))
+def test_step_budget_ending_in_a_nested_scope_reads_on_in_document_order(window, receiver):
+    # The steps end among the siblings inside a panel, and both levels start
+    # with controls the provider had searched. Reading on takes the rest of
+    # the panel first, then what follows the panel up to the window.
+    searched_menu(window.root)
+    panel = Node("panel", window.root)
+    searched_menu(panel)
+    inside = managed_then_siblings(panel, 140)[-1]
+    after = text_field("field", window.root, focused=True)
+    if receiver == "inside":
+        inside.states.add("FOCUSED")
+
+    sequence = capture_past_the_step_budget(window)
+
+    assert sequence.obj is (inside if receiver == "inside" else after)
+    assert sequence.source == "collection"
+    sequence.validate()
+
+
+def test_step_budget_ending_in_a_hidden_scope_reads_on_after_it(window):
+    # The steps end inside a closed panel that kept a focused control. Reading
+    # on leaves the panel, as the tree walk does, and reaches the field.
+    panel = Node("closed", window.root, states=())
+    managed_then_siblings(panel, 128)
+    text_field("retained", panel, focused=True)
+    field = text_field("field", window.root, focused=True)
+
+    sequence = capture_past_the_step_budget(window)
+
+    assert sequence.obj is field
+    assert sequence.source == "collection"
+    sequence.validate()
+
+
+def test_focused_table_past_the_step_budget_is_the_receiver(window):
+    # The focused file list holds more cells than the tree walk reads. Past
+    # the budget it is still the first FOCUSED object, as the provider answers,
+    # and its cells are not read.
+    managed_then_siblings(window.root, 128)
+    files = Node("files", window.root, role="table", states=("SHOWING", "VISIBLE", "MANAGES_DESCENDANTS", "FOCUSED"))
+    for index in range(1200):
+        Node(f"file-cell-{index}", files, role="table cell")
+
+    sequence = capture_past_the_step_budget(window)
+
+    assert sequence.obj is files
+    assert sequence.source == "collection"
+    sequence.validate()
+
+
+@pytest.mark.parametrize("broken", ("index", "parent"))
+def test_step_budget_at_an_unknown_position_skips_the_searched_scopes(window, broken):
+    # The steps end inside a panel whose place in the window cannot be read.
+    # The tree walk decides, and does not spend its nodes on the menu that a
+    # provider query had searched completely. Unchanged by reading on.
+    Node("managed", window.root, states=("SHOWING", "VISIBLE", "MANAGES_DESCENDANTS"))
+    searched_menu(window.root)
+    panel = Node("panel", window.root)
+    managed_then_siblings(panel, 128)
+    field = text_field("field", window.root, focused=True)
+    if broken == "parent":
+        panel.parent = Node("other-frame", role="frame")
+        panel.parent.children.append(panel)
+        sequence = capture_past_the_step_budget(window)
+    else:
+        original = window.ax.atspi.Accessible.get_index_in_parent
+        with patch.object(
+            window.ax.atspi.Accessible, "get_index_in_parent", lambda obj: -1 if obj is panel else original(obj)
+        ):
+            sequence = capture_past_the_step_budget(window)
 
     assert sequence.obj is field
     assert sequence.source == "tree"
     sequence.validate()
 
 
-def test_looping_provider_answers_exhaust_the_step_budget_and_use_the_tree(window):
+def test_window_larger_than_the_node_budget_without_focus_is_still_reported(window, native_modules):
+    # Unchanged: the allowance of a named control's walk is not the window's.
+    for index in range(1100):
+        Node(f"control-{index}", window.root)
+    discovery = native_modules.sequence.NativeFocusDiscovery(window.ax, window.root, window.ax.ctx)
+
+    with pytest.raises(window.failure, match="exceeded its initial budget"):
+        discovery.discover()
+
+
+def test_looping_provider_answers_exhaust_the_step_budget_and_the_client_reads_on(window):
     container = Node("managed", window.root, states=("SHOWING", "VISIBLE", "MANAGES_DESCENDANTS"))
     field = text_field("field", window.root, focused=True)
     calls = 0
@@ -341,7 +468,7 @@ def test_looping_provider_answers_exhaust_the_step_budget_and_use_the_tree(windo
 
     assert calls == 256
     assert sequence.obj is field
-    assert sequence.source == "tree"
+    assert sequence.source == "collection"
     sequence.validate()
 
 
@@ -379,14 +506,229 @@ def test_bounded_scopes_keep_their_provider_queries_and_receiver(window, count):
     sequence.validate()
 
 
-def test_known_limit_focus_only_inside_an_oversized_managed_list(window):
-    # Past 65,536 children no search enters an unfocused managed container,
-    # even when an item inside it is focused. Check the child-read bound;
-    # this case makes no claim that recipient discovery is complete.
+def oversized_list(window, *, focused_child, controls=0):
     pane = Node("pane", window.root, role="root pane")
-    huge = Virtual("rows", pane, 70_000, role="list", focused_child=3)
-    text_field("field", Node("toolbar", pane, role="tool bar"), focused=False)
+    toolbar = Node("toolbar", pane, role="tool bar")
+    for index in range(controls):
+        Node(f"control-{index}", toolbar, role="push button")
+    huge = Virtual("rows", pane, 70_000, role="list", focused_child=focused_child)
+    text_field("field", toolbar, focused=False)
+    return pane, huge
+
+
+def test_known_limit_focus_only_inside_an_oversized_managed_list(window):
+    # Past 65,536 children no search of the window enters an unfocused managed
+    # container, even when an item inside it is focused, and app typing names
+    # no control. Check the child-read bound; this case makes no claim that
+    # recipient discovery is complete.
+    _, huge = oversized_list(window, focused_child=3)
 
     window.capture()
 
     assert huge.created == {"provider": 0, "client": 0}
+
+
+@pytest.mark.parametrize(
+    ("target", "controls"),
+    (("list", 0), ("list", 1100), ("item", 0), ("item", 1100), ("pane", 0)),
+    ids=("list", "list-in-a-window-past-the-node-budget", "item", "item-in-a-window-past-the-node-budget", "pane"),
+)
+def test_item_alone_focused_inside_an_addressed_oversized_list_is_the_receiver(window, target, controls):
+    # Typing on an element names a control: the list, the item, or a pane
+    # around the list. The provider finds no focus outside the list and is not
+    # asked to search it; the walk of the named control reads the items in
+    # order, before the tree walk spends its nodes on the window's controls.
+    pane, huge = oversized_list(window, focused_child=3, controls=controls)
+    item = huge.child(3, provider=False)
+    huge.created["client"] = 0
+
+    sequence = window.capture({"list": huge, "pane": pane, "item": item}[target])
+
+    assert (sequence.obj.parent, sequence.obj.index) == (huge, 3)
+    assert huge.created == {"provider": 0, "client": 0 if target == "item" else 4}
+    sequence.validate()
+
+
+def test_named_control_is_not_walked_when_the_search_met_no_oversized_container(window):
+    # Nothing is focused and no container is oversized: the walk of the named
+    # pane has nothing to add, and typing on it reads what app typing reads.
+    pane, huge = oversized_list(window, focused_child=None, controls=50)
+    huge.count = 100
+    with patch.object(window.ax.atspi.Accessible, "get_child_at_index", wraps=child_at) as children:
+        window.capture()
+        app_reads = children.call_count
+        with pytest.raises(window.failure, match="no observed current keyboard recipient"):
+            window.capture(pane)
+
+    assert children.call_count == 2 * app_reads
+
+
+def test_first_of_two_addressed_oversized_lists_is_read_first(window):
+    pane = Node("pane", window.root, role="root pane")
+    first = Virtual("first", pane, 70_000, role="list", focused_child=2)
+    second = Virtual("second", pane, 70_000, role="list", focused_child=1)
+
+    sequence = window.capture(pane)
+
+    assert (sequence.obj.parent, sequence.obj.index) == (first, 2)
+    assert second.created == {"provider": 0, "client": 0}
+
+
+def test_container_forwarding_observes_the_item_inside_the_requested_oversized_list(window, native_modules):
+    # Typing on a container first asks which control inside it holds focus.
+    _, huge = oversized_list(window, focused_child=3)
+    current = importlib.import_module("computer_use_linux.control.native_current_receiver")
+    service = current.NativeCurrentReceiver(
+        SimpleNamespace(ax=window.ax), SimpleNamespace(keep=lambda _surface, obj: obj.name), None
+    )
+
+    evidence = service._observe(huge, {"surface": "s"}, SimpleNamespace(accessible=window.root), window.ax.ctx)
+
+    assert evidence == {"state": "confirmed", "node": "rows-cell-3", "ancestors": ["rows"]}
+    assert huge.created == {"provider": 0, "client": 4}
+
+
+def test_app_typing_under_a_focused_scope_reads_no_oversized_list(window):
+    # Unchanged: narrowing to a focused pane is still a search of the window,
+    # and app typing names no control.
+    window.root.interfaces.remove("Collection")
+    pane = Node("pane", window.root, states=("SHOWING", "VISIBLE", "FOCUSED"))
+    huge = Virtual("rows", pane, 70_000, role="list", focused_child=3)
+
+    sequence = window.capture()
+
+    assert sequence.obj is pane
+    assert huge.created == {"provider": 0, "client": 0}
+
+
+@pytest.mark.parametrize("search", ("no-provider-search", "steps-ended-at-an-unknown-position"))
+def test_window_search_precedes_the_walk_of_the_named_control(window, search):
+    # The window has a focused field outside the named list. The search of the
+    # window is not complete before the tree walk, so that walk comes first,
+    # finds the field, and the items of the list are not read.
+    pane = Node("pane", window.root)
+    huge = Virtual("rows", pane, 70_000, role="list", focused_child=3)
+    if search == "no-provider-search":
+        window.root.interfaces.remove("Collection")
+    else:
+        panel = Node("panel", window.root)
+        managed_then_siblings(panel, 128)
+        panel.parent = Node("other-frame", role="frame")
+        panel.parent.children.append(panel)
+    text_field("field", window.root, focused=True)
+
+    with pytest.raises(window.failure, match="independent control"):
+        window.capture(huge)
+
+    assert huge.created == {"provider": 0, "client": 0}
+
+
+def test_addressed_oversized_list_is_read_without_a_provider_search(window):
+    # The window offers no Collection: the tree walk reads the window, passing
+    # over the list, and the walk of the named list follows it.
+    _, huge = oversized_list(window, focused_child=3)
+    window.root.interfaces.remove("Collection")
+
+    sequence = window.capture(huge)
+
+    assert (sequence.obj.parent, sequence.obj.index) == (huge, 3)
+    assert huge.created == {"provider": 0, "client": 4}
+    sequence.validate()
+
+
+@pytest.mark.parametrize("target", ("list", "pane"))
+def test_addressed_oversized_list_passed_before_the_step_budget_ended_is_read(window, target):
+    # The provider searched the pane and passed the list in it, then its steps
+    # ended among the siblings. Reading on finds no focus after them, and the
+    # named control is read, although the provider's search of it was complete.
+    Node("managed", window.root, states=("SHOWING", "VISIBLE", "MANAGES_DESCENDANTS"))
+    pane = Node("pane", window.root, role="root pane")
+    huge = Virtual("rows", pane, 70_000, role="list", focused_child=3)
+    for index in range(140):
+        Node(f"root-sibling-{index}", window.root)
+
+    sequence = capture_past_the_step_budget(window, huge if target == "list" else pane)
+
+    assert (sequence.obj.parent, sequence.obj.index) == (huge, 3)
+    assert huge.created == {"provider": 0, "client": 4}
+    sequence.validate()
+
+
+def test_search_inside_an_oversized_list_reads_its_items(window, native_modules):
+    _, huge = oversized_list(window, focused_child=3)
+    discovery = native_modules.sequence.NativeFocusDiscovery(window.ax, window.root, window.ax.ctx)
+
+    found, path = discovery.discover(subtree=huge)
+
+    assert (found.parent, found.index) == (huge, 3)
+    assert path == ("rows-cell-3", "rows", "pane", "root")
+    assert huge.created == {"provider": 0, "client": 4}
+
+
+@pytest.mark.parametrize("ending", ("allowance", "failed-read"))
+def test_reading_an_addressed_oversized_list_cannot_fail_a_known_receiver(window, ending):
+    # A focus event named an item far inside the list. Reading the list ends
+    # before that item, at its allowance or at an item that cannot be read.
+    # Neither is a failure, and the known receiver is kept.
+    _, huge = oversized_list(window, focused_child=5000)
+    item = huge.child(5000, provider=False)
+    huge.created["client"] = 0
+    window.ax.focus_events[item.name] = item
+    original = window.ax.atspi.Accessible.get_child_at_index
+
+    def read(obj, index):
+        return None if (ending, obj, index) == ("failed-read", huge, 2) else original(obj, index)
+
+    with patch.object(window.ax.atspi.Accessible, "get_child_at_index", read):
+        sequence = window.capture(huge)
+
+    assert sequence.obj is item
+    assert huge.created["provider"] == 0
+    # The list itself is the first of the 1,024 objects its walk reads.
+    assert huge.created["client"] == (2 if ending == "failed-read" else 1023)
+    sequence.validate()
+
+
+@pytest.mark.parametrize("code", ("cancelled", "deadline_exceeded"))
+def test_request_failure_while_reading_an_addressed_oversized_list_is_raised(window, native_modules, code):
+    _, huge = oversized_list(window, focused_child=5000)
+    failure = window.failure("The request cannot continue.", code)
+    discovery = native_modules.sequence.NativeFocusDiscovery(window.ax, window.root, window.ax.ctx)
+    original = window.ax.atspi.Accessible.get_child_at_index
+
+    def read(obj, index):
+        if obj is huge and index == 2:
+            raise failure
+        return original(obj, index)
+
+    with patch.object(window.ax.atspi.Accessible, "get_child_at_index", read):
+        with pytest.raises(window.failure) as raised:
+            discovery.discover(addressed=huge)
+
+    assert raised.value is failure
+
+
+@pytest.mark.parametrize("items", ("distinct", "one-object"))
+def test_known_limit_focus_far_inside_an_addressed_oversized_list(window, items):
+    # No event named the item, and it lies past what the walk of the named
+    # list reads, also when the list answers every index with one object.
+    # Check the read bounds; this case makes no claim that recipient discovery
+    # is complete.
+    _, huge = oversized_list(window, focused_child=5000)
+    shared = Node("rows-cell", role="table cell", states=("VISIBLE",))
+    shared.parent, shared.index = huge, 0
+    original, reads = window.ax.atspi.Accessible.get_child_at_index, []
+
+    def read(obj, index):
+        if obj is not huge:
+            return original(obj, index)
+        reads.append(index)
+        return shared if items == "one-object" else original(obj, index)
+
+    with patch.object(window.ax.atspi.Accessible, "get_child_at_index", read):
+        with pytest.raises(window.failure):
+            window.capture(huge)
+
+    assert huge.created["provider"] == 0
+    # The list itself is the first of the 1,024 objects its walk reads.
+    assert reads == list(range(1023))

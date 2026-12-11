@@ -77,10 +77,14 @@ class NativeSequenceReceiver(NativeFocusDiscovery):
                             current, path = self.obj, self.parent_keys
                         else:
                             recipients.hint = None
+                            # The search of the window reads no container
+                            # too large to search. The addressed control is
+                            # named, so the search may read inside it.
                             current, path = self.discover(
                                 probe=True,
                                 subtree=obj if pointer_focused else None,
                                 terminal=self.text_receiver_terminal,
+                                addressed=obj,
                             )
                         key = self._key(obj)
                         require(
