@@ -35,9 +35,10 @@ class NativeFocusDiscovery:
     # each child read creates one in the provider. No search of the window,
     # by the provider or by the tree walk, enters such a container with more
     # children than this while it is not focused. Only the walk of a control
-    # the caller named reads its children, SEARCH_NODES objects at most.
-    # at-spi2-core 2.50 and later read at most the same number of children
-    # of one object in a provider query.
+    # the caller named, or a search that starts at the container itself,
+    # reads its children, SEARCH_NODES objects at most. at-spi2-core 2.50 and
+    # later read at most the same number of children of one object in a
+    # provider query.
     MANAGED_CHILDREN = 65536
     # Each provider query and each later sibling read while resuming counts.
     # Past this budget the client reads on from the provider's position.
@@ -180,18 +181,16 @@ class NativeFocusDiscovery:
         states = self._states(node)
         if states.contains(flags.FOCUSED):
             return node
-        if not self._unbounded(node, states):
+        if not self._passes_over(node, states):
             found = self._provider_search(node, rule, steps)
             if found is not None:
                 return found
         scope_key = self._key(scope)
         for _ in range(128):
-            parent = self._call("get_parent", node)
-            index = self._call("get_index_in_parent", node)
-            count = None if parent is None else self._call("get_child_count", parent)
-            # pylint: disable-next=unidiomatic-typecheck
-            if type(index) is not int or type(count) is not int or not 0 <= index < count <= 2147483647:
+            place = self._place(node)
+            if place is None:
                 break
+            parent, index, count = place
             for position in range(index + 1, count):
                 self._step(steps, parent, position)
                 sibling = self._call("get_child_at_index", parent, position)
@@ -200,7 +199,7 @@ class NativeFocusDiscovery:
                 states = self._states(sibling)
                 if states.contains(flags.FOCUSED):
                     return sibling
-                if not self._unbounded(sibling, states):
+                if not self._passes_over(sibling, states):
                     found = self._provider_search(sibling, rule, steps)
                     if found is not None:
                         return found
@@ -210,6 +209,30 @@ class NativeFocusDiscovery:
             node = parent
         # Parents that do not lead back to scope leave the later siblings unknown.
         raise _ProviderSearchIncomplete()
+
+    def _place(self, obj):
+        """Return obj's parent, obj's index in it and the parent's child count, or None.
+
+        A resumed search starts after this index, so the parent has to hold
+        obj there. A toolkit can report another index: GTK 3 gives the content
+        box of a dialog with a header bar index 0, where the header bar is.
+        Starting after such an index searches siblings twice or passes over
+        them. The place is then looked for among the parent's first
+        RESUME_STEPS children, and stays unknown when it is not there.
+        """
+        parent = self._call("get_parent", obj)
+        count = None if parent is None else self._call("get_child_count", parent)
+        # pylint: disable-next=unidiomatic-typecheck
+        if type(count) is not int or not 0 < count <= 2147483647:
+            return None
+        key, reported = self._key(obj), self._call("get_index_in_parent", obj)
+        # pylint: disable-next=unidiomatic-typecheck
+        first = [reported] if type(reported) is int and 0 <= reported < count else []
+        for index in (*first, *(index for index in range(min(count, self.RESUME_STEPS)) if index not in first)):
+            child = self._call("get_child_at_index", parent, index)
+            if child is not None and self._key(child) == key:
+                return parent, index, count
+        return None
 
     def _first_match(self, scope, rule, steps):
         self._step(steps, scope, 0)
@@ -251,26 +274,29 @@ class NativeFocusDiscovery:
             if self._key(parent) == root_key:
                 rest = self._walk(pending=levels[::-1], counted=set())
                 return next((obj for obj in rest if self.is_focused(obj)), None)
-            index, parent = self._call("get_index_in_parent", parent), self._call("get_parent", parent)
-            # pylint: disable-next=unidiomatic-typecheck
-            if type(index) is not int or index < 0 or parent is None:
+            place = self._place(parent)
+            if place is None:
                 break
-            index += 1
+            parent, index = place[0], place[1] + 1
         # Parents that do not lead back to the window leave the position unknown.
         raise _ProviderSearchIncomplete()
 
     def _unbounded(self, obj, states, count=None):
-        """An unfocused container that manages more children than a search can read in full.
-
-        The discovery remembers that it met one: only then does the walk of a
-        named control have anything to add to the search of the window.
-        """
+        """An unfocused container that manages more children than a search can read in full."""
         flags = self.ax.atspi.StateType
         if not states.contains(flags.MANAGES_DESCENDANTS) or states.contains(flags.FOCUSED):
             return False
         count = self._call("get_child_count", obj) if count is None else count
         # pylint: disable-next=unidiomatic-typecheck
-        if type(count) is int and 0 <= count <= self.MANAGED_CHILDREN:
+        return type(count) is not int or not 0 <= count <= self.MANAGED_CHILDREN
+
+    def _passes_over(self, obj, states, count=None):
+        """Record and report that a search leaves obj, an oversized container, unread.
+
+        Only after one was passed over does the walk of a named control have
+        anything to add to the search of the window.
+        """
+        if not self._unbounded(obj, states, count):
             return False
         self._oversized_met = True
         return True
@@ -347,7 +373,6 @@ class NativeFocusDiscovery:
                     raise _InitialProbeBudget(
                         "The native focused-object search exceeded its initial budget.", "input_unavailable"
                     )
-            self.ax.live(obj)
             states = self._states(obj)
             if self._hidden(obj, states):
                 continue
@@ -363,7 +388,7 @@ class NativeFocusDiscovery:
                 "The native focused-object search is incomplete.",
                 "input_unavailable",
             )
-            if self._unbounded(obj, states, count):
+            if self._passes_over(obj, states, count):
                 # Passed over, so that it cannot keep the walk from a receiver
                 # elsewhere. The walk of a named control reads its children
                 # once the rest of that control is read, and so does a search
@@ -379,6 +404,15 @@ class NativeFocusDiscovery:
             yield from self._unfailing(self._walk(pending=[children], named=True))
 
     def discover(self, *, probe=False, subtree=None, terminal=None, addressed=None):
+        """Return the current focused object and its path up to the window, or (None, ()).
+
+        probe keeps searching when a focus event already names a candidate.
+        subtree limits the search to one control. terminal ends it at a
+        focused object that needs no look below it. addressed is the control
+        the caller's input names: when the search of the window finds no
+        focused object, that control is walked too, with the oversized
+        containers in it.
+        """
         candidates = {}
         root_key = self._key(self.root)
         # Events are candidates, not state authority. A later notification

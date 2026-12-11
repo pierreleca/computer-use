@@ -135,10 +135,16 @@ def window(native_modules):
     )
     x_window = SimpleNamespace(key="x-window", accessible=root)
 
-    def capture(target=None):
-        # App and desktop typing name no control; typing on an element names it.
+    def capture(target=None, *, pointer_focused=False):
+        # App and desktop typing name no control; typing on an element names
+        # it, after focusing it with the pointer or not.
         return native_modules.sequence.NativeSequenceReceiver(
-            backend, x_window, context, recipients=SimpleNamespace(hint=None), obj=target
+            backend,
+            x_window,
+            context,
+            recipients=SimpleNamespace(hint=None),
+            obj=target,
+            pointer_focused=pointer_focused,
         )
 
     return SimpleNamespace(root=root, ax=ax, capture=capture, failure=native_modules.protocol.Failure)
@@ -416,29 +422,53 @@ def test_focused_table_past_the_step_budget_is_the_receiver(window):
     sequence.validate()
 
 
-@pytest.mark.parametrize("broken", ("index", "parent"))
-def test_step_budget_at_an_unknown_position_skips_the_searched_scopes(window, broken):
-    # The steps end inside a panel whose place in the window cannot be read.
-    # The tree walk decides, and does not spend its nodes on the menu that a
-    # provider query had searched completely. Unchanged by reading on.
+def test_step_budget_at_an_unknown_position_skips_the_searched_scopes(window):
+    # The steps end inside a panel whose place in the window cannot be read:
+    # its parent is another frame. The tree walk decides, and does not spend
+    # its nodes on the menu that a provider query had searched completely.
+    # Unchanged by reading on.
     Node("managed", window.root, states=("SHOWING", "VISIBLE", "MANAGES_DESCENDANTS"))
     searched_menu(window.root)
     panel = Node("panel", window.root)
     managed_then_siblings(panel, 128)
     field = text_field("field", window.root, focused=True)
-    if broken == "parent":
-        panel.parent = Node("other-frame", role="frame")
-        panel.parent.children.append(panel)
-        sequence = capture_past_the_step_budget(window)
-    else:
-        original = window.ax.atspi.Accessible.get_index_in_parent
-        with patch.object(
-            window.ax.atspi.Accessible, "get_index_in_parent", lambda obj: -1 if obj is panel else original(obj)
-        ):
-            sequence = capture_past_the_step_budget(window)
+    panel.parent = Node("other-frame", role="frame")
+    panel.parent.children.append(panel)
+
+    sequence = capture_past_the_step_budget(window)
 
     assert sequence.obj is field
     assert sequence.source == "tree"
+    sequence.validate()
+
+
+@pytest.mark.parametrize("reported", (-1, 0, 3), ids=("no-index", "index-too-small", "index-too-large"))
+@pytest.mark.parametrize("ends", ("search-completes", "steps-end"))
+def test_control_that_misreports_its_index_is_looked_up_in_its_parent(window, reported, ends):
+    # GTK 3 gives the content box of a dialog with a header bar the index of
+    # the header bar. The panel here reports no index, the index of the menu
+    # before it, or the index of the field after it. The search resumes after
+    # the place the window really holds the panel at: the menu is not searched
+    # again and the field is not passed over, also when reading on.
+    searched_menu(window.root)
+    panel = Node("panel", window.root)
+    managed_then_siblings(panel, 128 if ends == "steps-end" else 3)
+    Node("status", window.root)
+    field = text_field("field", window.root, focused=True)
+    original = window.ax.atspi.Accessible.get_index_in_parent
+
+    def index(obj):
+        return reported if obj is panel else original(obj)
+
+    with patch.object(window.ax.atspi.Accessible, "get_index_in_parent", index):
+        with patch.object(window.ax.atspi.Collection, "get_matches", wraps=provider_matches) as queries:
+            sequence = window.capture()
+
+    scopes = [call.args[0].name for call in queries.call_args_list]
+    assert scopes.count("root-menu") == 0 and scopes.count("panel") == 0
+    assert ("status" in scopes) == (ends == "search-completes")
+    assert sequence.obj is field
+    assert sequence.source == "collection"
     sequence.validate()
 
 
@@ -592,6 +622,20 @@ def test_named_control_is_not_walked_when_the_search_met_no_oversized_container(
     assert children.call_count == 2 * app_reads
 
 
+@pytest.mark.parametrize("target", ("list", "pane"))
+def test_item_inside_an_oversized_list_is_the_receiver_after_a_pointer_focus(window, target):
+    # After a pointer focus the search starts at the named control, not at
+    # the window: the list is read as the start of that search, or as an
+    # oversized container inside the named pane.
+    pane, huge = oversized_list(window, focused_child=3)
+
+    sequence = window.capture(huge if target == "list" else pane, pointer_focused=True)
+
+    assert (sequence.obj.parent, sequence.obj.index) == (huge, 3)
+    assert huge.created == {"provider": 0, "client": 4}
+    sequence.validate()
+
+
 def test_first_of_two_addressed_oversized_lists_is_read_first(window):
     pane = Node("pane", window.root, role="root pane")
     first = Virtual("first", pane, 70_000, role="list", focused_child=2)
@@ -630,24 +674,48 @@ def test_app_typing_under_a_focused_scope_reads_no_oversized_list(window):
     assert huge.created == {"provider": 0, "client": 0}
 
 
-@pytest.mark.parametrize("search", ("no-provider-search", "steps-ended-at-an-unknown-position"))
+@pytest.mark.parametrize(
+    "search",
+    (
+        "no-provider-search",
+        "container-at-a-misreported-index",
+        "steps-ended-at-an-unknown-position",
+        "steps-ended-at-a-misreported-index",
+    ),
+)
 def test_window_search_precedes_the_walk_of_the_named_control(window, search):
-    # The window has a focused field outside the named list. The search of the
-    # window is not complete before the tree walk, so that walk comes first,
-    # finds the field, and the items of the list are not read.
+    # The window has a focused field outside the named list, and the search
+    # of the window is not complete before the tree walk: there is no provider
+    # search, or a control reports an index that its parent does not confirm,
+    # or the steps end where the position cannot be read. The tree walk comes
+    # first, finds the field, and the items of the list are not read.
     pane = Node("pane", window.root)
     huge = Virtual("rows", pane, 70_000, role="list", focused_child=3)
+    misplaced = None
     if search == "no-provider-search":
         window.root.interfaces.remove("Collection")
+    elif search == "container-at-a-misreported-index":
+        misplaced = pane
     else:
         panel = Node("panel", window.root)
         managed_then_siblings(panel, 128)
-        panel.parent = Node("other-frame", role="frame")
-        panel.parent.children.append(panel)
+        if search == "steps-ended-at-an-unknown-position":
+            panel.parent = Node("other-frame", role="frame")
+            panel.parent.children.append(panel)
+        else:
+            misplaced = panel
     text_field("field", window.root, focused=True)
+    original = window.ax.atspi.Accessible.get_index_in_parent
+    # The misplaced control answers with the index of the field, the window's
+    # last child, so that resuming after it would pass over the field.
+    index_of_field = len(window.root.children) - 1
 
-    with pytest.raises(window.failure, match="independent control"):
-        window.capture(huge)
+    def index(obj):
+        return index_of_field if obj is misplaced else original(obj)
+
+    with patch.object(window.ax.atspi.Accessible, "get_index_in_parent", index):
+        with pytest.raises(window.failure, match="independent control"):
+            window.capture(huge)
 
     assert huge.created == {"provider": 0, "client": 0}
 
